@@ -160,6 +160,7 @@ export default class Server implements Party.Server {
   }
 
   async onAlarm() {
+    console.log(`[onAlarm] cachedRoomId=${this.cachedRoomId}`);
     const now = Date.now();
     const roomId = this.cachedRoomId ?? (await this.room.storage.get<string>("_roomId")) ?? "space";
     const isTankRoom = roomId === "playground-tank";
@@ -207,52 +208,60 @@ export default class Server implements Party.Server {
   }
 
   async onConnect(conn: Party.Connection, ctx: Party.ConnectionContext) {
-    const alien: AlienData = {
-      country: this.get_valid_country_code(ctx.request)
-    };
-    await this.room.storage.put(`alien:${conn.id}`, alien);
-    await this.room.storage.put(`activity:${conn.id}`, Date.now());
-    await this.ensureSweepAlarm();
+    console.log(`[onConnect] conn=${conn.id} room=${this.room.id} origin=${ctx.request.headers.get("origin")} ua=${ctx.request.headers.get("user-agent")?.slice(0, 80)}`);
+    try {
+      const alien: AlienData = {
+        country: this.get_valid_country_code(ctx.request)
+      };
+      await this.room.storage.put(`alien:${conn.id}`, alien);
+      await this.room.storage.put(`activity:${conn.id}`, Date.now());
+      await this.ensureSweepAlarm();
 
-    const isTankRoom = this.room.id === "playground-tank";
+      const isTankRoom = this.room.id === "playground-tank";
 
-    // Record flight in SQLite (space room only)
-    if (!isTankRoom) {
-      this.initSql();
-      this.room.storage.sql.exec(
-        `INSERT OR REPLACE INTO flights (conn_id, country, started_at, completed) VALUES (?, ?, ?, 0)`,
-        conn.id,
-        alien.country,
-        Date.now()
+      // Record flight in SQLite (space room only)
+      if (!isTankRoom) {
+        this.initSql();
+        this.room.storage.sql.exec(
+          `INSERT OR REPLACE INTO flights (conn_id, country, started_at, completed) VALUES (?, ?, ?, 0)`,
+          conn.id,
+          alien.country,
+          Date.now()
+        );
+      }
+
+      // Get all current aliens from storage
+      const alienEntries = await this.room.storage.list<AlienData>({ prefix: "alien:" });
+      const currentEntities = Array.from(alienEntries.entries()).map(([key, data]) => ({
+        id: key.replace("alien:", ""),
+        ...data
+      }));
+
+      // Include ghost flights for the space room
+      const ghosts = !isTankRoom ? this.getGhostFlights(conn.id) : [];
+
+      conn.send(
+        JSON.stringify({
+          type: "init",
+          [isTankRoom ? "fish" : "aliens"]: currentEntities,
+          ...(ghosts.length > 0 ? { ghosts } : {})
+        })
       );
+
+      this.room.broadcast(
+        JSON.stringify({
+          type: isTankRoom ? "new_fish" : "new_alien",
+          id: conn.id,
+          country: alien.country
+        }),
+        [conn.id]
+      );
+
+      console.log(`[onConnect] success conn=${conn.id} aliens=${currentEntities.length} ghosts=${ghosts.length}`);
+    } catch (e) {
+      console.error(`[onConnect] error conn=${conn.id}:`, e);
+      throw e;
     }
-
-    // Get all current aliens from storage
-    const alienEntries = await this.room.storage.list<AlienData>({ prefix: "alien:" });
-    const currentEntities = Array.from(alienEntries.entries()).map(([key, data]) => ({
-      id: key.replace("alien:", ""),
-      ...data
-    }));
-
-    // Include ghost flights for the space room
-    const ghosts = !isTankRoom ? this.getGhostFlights(conn.id) : [];
-
-    conn.send(
-      JSON.stringify({
-        type: "init",
-        [isTankRoom ? "fish" : "aliens"]: currentEntities,
-        ...(ghosts.length > 0 ? { ghosts } : {})
-      })
-    );
-
-    this.room.broadcast(
-      JSON.stringify({
-        type: isTankRoom ? "new_fish" : "new_alien",
-        id: conn.id,
-        country: alien.country
-      }),
-      [conn.id]
-    );
 
     console.log(`Connection ${conn.id} connected from ${alien.country} to room ${this.room.id}`);
   }
@@ -311,6 +320,7 @@ export default class Server implements Party.Server {
   }
 
   async onClose(conn: Party.Connection) {
+    console.log(`[onClose] conn=${conn.id}`);
     await this.room.storage.delete(`alien:${conn.id}`);
     await this.room.storage.delete(`activity:${conn.id}`);
 
