@@ -36,6 +36,8 @@ export default class Server implements Party.Server {
     }
   }
 
+  private sqlAvailable = false;
+
   private initSql() {
     if (this.sqlInitialized) return;
     if (this.room.id !== "space") {
@@ -43,42 +45,49 @@ export default class Server implements Party.Server {
       return;
     }
 
-    this.room.storage.sql.exec(`
-      CREATE TABLE IF NOT EXISTS flights (
-        conn_id TEXT PRIMARY KEY,
-        country TEXT NOT NULL,
-        started_at INTEGER NOT NULL,
-        completed INTEGER NOT NULL DEFAULT 0
-      )
-    `);
+    try {
+      this.room.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS flights (
+          conn_id TEXT PRIMARY KEY,
+          country TEXT NOT NULL,
+          started_at INTEGER NOT NULL,
+          completed INTEGER NOT NULL DEFAULT 0
+        )
+      `);
 
-    this.room.storage.sql.exec(`
-      CREATE TABLE IF NOT EXISTS waypoints (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        conn_id TEXT NOT NULL,
-        x REAL NOT NULL,
-        y REAL NOT NULL,
-        dt INTEGER NOT NULL
-      )
-    `);
+      this.room.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS waypoints (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          conn_id TEXT NOT NULL,
+          x REAL NOT NULL,
+          y REAL NOT NULL,
+          dt INTEGER NOT NULL
+        )
+      `);
 
-    // Prune old flights (keep last 30 days)
-    const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
-    this.room.storage.sql.exec(
-      `DELETE FROM waypoints WHERE conn_id IN (SELECT conn_id FROM flights WHERE started_at < ?)`,
-      cutoff
-    );
-    this.room.storage.sql.exec(
-      `DELETE FROM flights WHERE started_at < ?`,
-      cutoff
-    );
+      // Prune old flights (keep last 30 days)
+      const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+      this.room.storage.sql.exec(
+        `DELETE FROM waypoints WHERE conn_id IN (SELECT conn_id FROM flights WHERE started_at < ?)`,
+        cutoff
+      );
+      this.room.storage.sql.exec(
+        `DELETE FROM flights WHERE started_at < ?`,
+        cutoff
+      );
+
+      this.sqlAvailable = true;
+    } catch (e) {
+      console.warn(`[initSql] SQLite not available, ghost flights disabled:`, e);
+      this.sqlAvailable = false;
+    }
 
     this.sqlInitialized = true;
   }
 
   private getGhostFlights(excludeConnId: string): GhostFlight[] {
     this.initSql();
-    if (this.room.id !== "space") return [];
+    if (this.room.id !== "space" || !this.sqlAvailable) return [];
 
     // Count real connections to decide how many ghosts
     let realCount = 0;
@@ -222,12 +231,14 @@ export default class Server implements Party.Server {
       // Record flight in SQLite (space room only)
       if (!isTankRoom) {
         this.initSql();
-        this.room.storage.sql.exec(
-          `INSERT OR REPLACE INTO flights (conn_id, country, started_at, completed) VALUES (?, ?, ?, 0)`,
-          conn.id,
-          alien.country,
-          Date.now()
-        );
+        if (this.sqlAvailable) {
+          this.room.storage.sql.exec(
+            `INSERT OR REPLACE INTO flights (conn_id, country, started_at, completed) VALUES (?, ?, ?, 0)`,
+            conn.id,
+            alien.country,
+            Date.now()
+          );
+        }
       }
 
       // Get all current aliens from storage
@@ -279,22 +290,24 @@ export default class Server implements Party.Server {
       await this.room.storage.put(`activity:${sender.id}`, Date.now());
 
       if (message.type === "waypoint") {
-        // Record waypoint in SQLite
+        // Record waypoint in SQLite (if available)
         this.initSql();
-        const flight = this.room.storage.sql.exec(
-          `SELECT started_at FROM flights WHERE conn_id = ?`,
-          sender.id
-        ).toArray() as { started_at: number }[];
+        if (this.sqlAvailable) {
+          const flight = this.room.storage.sql.exec(
+            `SELECT started_at FROM flights WHERE conn_id = ?`,
+            sender.id
+          ).toArray() as { started_at: number }[];
 
-        if (flight.length > 0) {
-          const dt = Date.now() - flight[0].started_at;
-          this.room.storage.sql.exec(
-            `INSERT INTO waypoints (conn_id, x, y, dt) VALUES (?, ?, ?, ?)`,
-            sender.id,
-            message.x,
-            message.y,
-            dt
-          );
+          if (flight.length > 0) {
+            const dt = Date.now() - flight[0].started_at;
+            this.room.storage.sql.exec(
+              `INSERT INTO waypoints (conn_id, x, y, dt) VALUES (?, ?, ?, ?)`,
+              sender.id,
+              message.x,
+              message.y,
+              dt
+            );
+          }
         }
 
         // Relay waypoint to other clients
@@ -329,10 +342,12 @@ export default class Server implements Party.Server {
     // Mark flight as completed (space room only)
     if (!isTankRoom) {
       this.initSql();
-      this.room.storage.sql.exec(
-        `UPDATE flights SET completed = 1 WHERE conn_id = ?`,
-        conn.id
-      );
+      if (this.sqlAvailable) {
+        this.room.storage.sql.exec(
+          `UPDATE flights SET completed = 1 WHERE conn_id = ?`,
+          conn.id
+        );
+      }
     }
 
     this.room.broadcast(
@@ -368,8 +383,8 @@ export default class Server implements Party.Server {
     // Stats endpoint - see how many flights are recorded
     if (url.pathname.endsWith("/stats") && req.method === "GET") {
       this.initSql();
-      if (this.room.id !== "space") {
-        return new Response(JSON.stringify({ room: this.room.id, flights: 0 }), {
+      if (this.room.id !== "space" || !this.sqlAvailable) {
+        return new Response(JSON.stringify({ room: this.room.id, flights: 0, sqlAvailable: this.sqlAvailable }), {
           headers: { "Content-Type": "application/json" }
         });
       }
