@@ -25,8 +25,15 @@ const MIN_WAYPOINTS = 3; // Don't replay flights with fewer waypoints
 
 export default class Server implements Party.Server {
   private sqlInitialized = false;
+  private cachedRoomId: string | null = null;
 
   constructor(readonly room: Party.Room) {}
+
+  private getRoomId(): string {
+    if (this.cachedRoomId) return this.cachedRoomId;
+    this.cachedRoomId = this.room.id;
+    return this.cachedRoomId;
+  }
 
   private initSql() {
     if (this.sqlInitialized) return;
@@ -149,7 +156,8 @@ export default class Server implements Party.Server {
 
   async onAlarm() {
     const now = Date.now();
-    const isTankRoom = this.room.id === "playground-tank";
+    const roomId = this.cachedRoomId;
+    const isTankRoom = roomId === "playground-tank";
     const prefix = isTankRoom ? "fish:" : "alien:";
 
     const activityEntries = await this.room.storage.list<number>({ prefix: "activity:" });
@@ -184,7 +192,7 @@ export default class Server implements Party.Server {
           })
         );
 
-        console.log(`Swept idle connection ${connId} from room ${this.room.id}`);
+        console.log(`Swept idle connection ${connId} from room ${roomId}`);
       }
     }
 
@@ -194,6 +202,9 @@ export default class Server implements Party.Server {
   }
 
   async onConnect(conn: Party.Connection, ctx: Party.ConnectionContext) {
+    // Cache room ID for use in onAlarm where this.room.id is unavailable
+    if (!this.cachedRoomId) this.cachedRoomId = this.room.id;
+
     const alien: AlienData = {
       country: this.get_valid_country_code(ctx.request)
     };
