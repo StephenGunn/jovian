@@ -27,12 +27,13 @@ export default class Server implements Party.Server {
   private sqlInitialized = false;
   private cachedRoomId: string | null = null;
 
-  constructor(readonly room: Party.Room) {}
-
-  private getRoomId(): string {
-    if (this.cachedRoomId) return this.cachedRoomId;
-    this.cachedRoomId = this.room.id;
-    return this.cachedRoomId;
+  constructor(readonly room: Party.Room) {
+    // Cache room ID immediately — room.id is inaccessible in onAlarm
+    try {
+      this.cachedRoomId = room.id;
+    } catch {
+      // room.id may throw if constructed in alarm context
+    }
   }
 
   private initSql() {
@@ -150,13 +151,17 @@ export default class Server implements Party.Server {
   async ensureSweepAlarm() {
     const alarm = await this.room.storage.getAlarm();
     if (!alarm) {
+      // Persist room ID so onAlarm can read it (room.id is inaccessible there)
+      if (this.cachedRoomId) {
+        await this.room.storage.put("_roomId", this.cachedRoomId);
+      }
       await this.room.storage.setAlarm(Date.now() + SWEEP_INTERVAL_MS);
     }
   }
 
   async onAlarm() {
     const now = Date.now();
-    const roomId = this.cachedRoomId;
+    const roomId = this.cachedRoomId ?? (await this.room.storage.get<string>("_roomId")) ?? "space";
     const isTankRoom = roomId === "playground-tank";
     const prefix = isTankRoom ? "fish:" : "alien:";
 
@@ -202,9 +207,6 @@ export default class Server implements Party.Server {
   }
 
   async onConnect(conn: Party.Connection, ctx: Party.ConnectionContext) {
-    // Cache room ID for use in onAlarm where this.room.id is unavailable
-    if (!this.cachedRoomId) this.cachedRoomId = this.room.id;
-
     const alien: AlienData = {
       country: this.get_valid_country_code(ctx.request)
     };
